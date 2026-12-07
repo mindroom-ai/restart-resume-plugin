@@ -6,17 +6,18 @@ import asyncio
 import fcntl
 import json
 import os
+import re
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 from mindroom.plugin_api import EVENT_BOT_READY, entity_directory, hook, is_human_user
-from mindroom.thread_tags import parse_thread_tag_record, parse_thread_tag_state_key
+from pydantic import BaseModel, ConfigDict, JsonValue, StringConstraints, ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.plugin_api import AgentLifecycleContext, ManagedEntity, RoomStateEvent
-    from mindroom.thread_tags import ThreadTagRecord
 
 THREAD_TAGS_EVENT_TYPE = "com.mindroom.thread.tags"
 PENDING_RESTART_TAGS = ("pending-restart", "restart-pending")
@@ -24,7 +25,60 @@ _ROOM_WORKERS = 3
 _ROOM_TIMEOUT_SECONDS = 10
 _ROOM_RETRY_TIMEOUT_SECONDS = 60
 _NOTE_LIMIT = 200
-type _SeenTag = tuple[str, RoomStateEvent, ThreadTagRecord]
+_TAG_NAME = re.compile(r"[a-z0-9-]{1,50}")
+type _SeenTag = tuple[str, RoomStateEvent, _TagRecord]
+
+
+class _TagRecord(BaseModel):
+    """Wire payload for one per-tag room state event."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    set_by: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    set_at: datetime
+    note: str | None = None
+    data: dict[str, JsonValue] | None = None
+
+
+def _parse_tag_key(state_key: str) -> tuple[str, str] | None:
+    try:
+        pair = json.loads(state_key)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(item, str) for item in pair):
+        return None
+    thread_id, tag = pair[0].strip(), pair[1].strip().lower()
+    return (thread_id, tag) if thread_id and _TAG_NAME.fullmatch(tag) else None
+
+
+def _valid_timestamp(value: JsonValue, *, utc: bool = False) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(value)
+        if utc and timestamp.tzinfo is not None:
+            timestamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
+def _valid_tag_data(tag: str, data: dict[str, JsonValue]) -> bool:
+    """Reject malformed payloads when a custom restart setting uses a predefined tag."""
+    if tag == "blocked" and "blocked_by" in data:
+        blocked_by = data["blocked_by"]
+        return isinstance(blocked_by, list) and all(isinstance(item, str) and item.strip() for item in blocked_by)
+    if tag == "waiting" and "waiting_on" in data:
+        waiting_on = data["waiting_on"]
+        return isinstance(waiting_on, str) and bool(waiting_on.strip())
+    if tag == "priority" and "level" in data:
+        level = data["level"]
+        return isinstance(level, str) and level.strip().lower() in ("high", "medium", "low")
+    if tag == "due" and "deadline" in data:
+        return _valid_timestamp(data["deadline"])
+    if tag == "snoozed":
+        return _valid_timestamp(data.get("until"), utc=True)
+    return True
 
 
 def _acquire_restart_claim(claim_path: Path) -> int | None:
@@ -92,7 +146,14 @@ def _target_user_id(agent: object, sender: str, entities: Mapping[str, ManagedEn
 
 
 async def _send_wake(
-    ctx: AgentLifecycleContext, room_id: str, thread_id: str, tag: str, record: ThreadTagRecord, target: str | None
+    ctx: AgentLifecycleContext,
+    room_id: str,
+    thread_id: str,
+    tag: str,
+    record: _TagRecord,
+    target: str | None,
+    *,
+    managed: bool,
 ) -> str | None:
     address = f"{target}, " if target else ""
     text = f"🔄 Restart completed — {address}this thread's `{tag}` changes are now live."
@@ -107,6 +168,8 @@ async def _send_wake(
         trigger_dispatch=True,
         requester_id=record.set_by,
         mentions=[target] if target else [],
+        # Managed state writes do not preserve the originating turn's capability denials.
+        extra_content={"com.mindroom.turn_restrictions": {"denied": ["*"]}} if managed else None,
     )
 
 
@@ -118,7 +181,7 @@ async def _notify_thread(
     entities: Mapping[str, ManagedEntity],
 ) -> bool:
     """Try ordered candidates until one wake is sent, then clear only covered tags."""
-    wake_for: tuple[str, str | None] | None = None
+    wake_for: tuple[str, str | None, bool] | None = None
     rejected: set[str] = set()
     clearable: dict[str, _SeenTag] = {}
     for tag, seen in candidates:
@@ -131,11 +194,11 @@ async def _notify_thread(
             and requester not in rejected
             and _is_requester_candidate(requester, ctx, entities)
         ):
-            target = _target_user_id(record.data.get("agent"), event.sender, entities)
-            route = (requester, target)
+            target = _target_user_id((record.data or {}).get("agent"), event.sender, entities)
+            route = (requester, target, managed)
             if wake_for is None:
                 try:
-                    event_id = await _send_wake(ctx, room_id, thread_id, tag, record, target)
+                    event_id = await _send_wake(ctx, room_id, thread_id, tag, record, target, managed=managed)
                 except ValueError:
                     # Core rejected this requester before sending. Only managed tags can fall back to legacy.
                     rejected.add(requester)
@@ -201,17 +264,22 @@ async def _notify_room_threads(
     records: dict[str, dict[str, list[_SeenTag]]] = {}
     tombstones: set[tuple[str, str]] = set()
     for state_key, event in tag_states.items():
-        pair = parse_thread_tag_state_key(state_key)
+        pair = _parse_tag_key(state_key)
         if pair is None or pair[1] not in pending_tags or not isinstance(event.content, dict):
-            continue
-        thread_id, tag = pair
-        # An occupied canonical slot shadows old spellings even if its own record cannot wake.
-        canonical_key = _canonical_key(thread_id, tag)
-        if state_key != canonical_key and canonical_key in tag_states:
             continue
         if not event.content:
             tombstones.add(pair)
-        elif (record := parse_thread_tag_record(tag, event.content)) is not None:
+            continue
+        thread_id, tag = pair
+        # An occupied canonical slot shadows old live records even if its own record cannot wake.
+        canonical_key = _canonical_key(thread_id, tag)
+        if state_key != canonical_key and canonical_key in tag_states:
+            continue
+        try:
+            record = _TagRecord.model_validate(event.content)
+        except ValidationError:
+            continue
+        if _valid_tag_data(tag, record.data or {}):
             records.setdefault(thread_id, {}).setdefault(tag, []).append((state_key, event, record))
 
     notified = 0

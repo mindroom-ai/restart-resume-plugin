@@ -14,8 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, call
 import nio
 import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import EXACT_MENTIONS_KEY, ORIGINAL_SENDER_KEY, resolve_runtime_paths
+from mindroom.constants import EXACT_MENTIONS_KEY, ORIGINAL_SENDER_KEY, TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.hooks.sender import build_hook_message_sender
@@ -38,6 +39,7 @@ TEAM = "@mindroom_squad:localhost"
 ROUTER = "@mindroom_router:localhost"
 BOT = "@builder:localhost"
 RETIRED = "@former_builder:localhost"
+INTERNAL = "@mindroom_user:localhost"
 EVENT_TYPE = "com.mindroom.thread.tags"
 
 
@@ -156,14 +158,18 @@ def make_real_context(runtime):
     return make
 
 
-@pytest.fixture(params=["@alice:bad!host", RETIRED])
+@pytest.fixture(params=["@alice:bad!host", RETIRED, INTERNAL])
 def rejected_requester(request, runtime) -> str:
+    config, paths = runtime
     if request.param == RETIRED:
-        _, paths = runtime
         update_matrix_state(
             paths,
             lambda state: state.add_account(managed_account_key("retired"), "former_builder", None, domain="localhost"),
         )
+    elif request.param == INTERNAL:
+        config.mindroom_user = MindRoomUserConfig()
+        persist_offline_entity_accounts(config, paths)
+        config.bot_accounts = [INTERNAL]
     return request.param
 
 
@@ -198,6 +204,7 @@ async def test_agent_vouches_for_wake_targeting_itself_and_quotes_note(make_cont
         trigger_dispatch=True,
         requester_id=ALICE,
         mentions=[CODE],
+        extra_content={TURN_RESTRICTIONS_KEY: {"denied": ["*"]}},
     )
     assert ctx.put_room_state.await_args_list == [_clear_call()]
 
@@ -231,6 +238,7 @@ async def test_wake_uses_requested_agent_or_team_then_tagging_agent(make_context
         trigger_dispatch=True,
         requester_id=ALICE,
         mentions=[target] if target is not None else [],
+        extra_content={TURN_RESTRICTIONS_KEY: {"denied": ["*"]}} if sender != ALICE else None,
     )
 
 
@@ -314,12 +322,17 @@ async def test_first_vouched_alias_wins_and_only_trusted_aliases_clear(
     assert ctx.logger.warning.call_count == (primary_sender != CODE)
 
 
-@pytest.mark.parametrize(("other_requester", "other_target"), [(BOB, "code"), (ALICE, "other")])
+@pytest.mark.parametrize(
+    ("other_sender", "other_requester", "other_target"),
+    [(CODE, BOB, "code"), (CODE, ALICE, "other"), (ALICE, ALICE, "code")],
+)
 @pytest.mark.asyncio
-async def test_wake_does_not_clear_an_alias_for_another_requester_or_target(
-    make_context, other_requester, other_target
+async def test_wake_does_not_clear_alias_with_different_requester_target_or_restrictions(
+    make_context, other_sender, other_requester, other_target
 ) -> None:
-    ctx = make_context(_tag_event(SECONDARY, set_by=other_requester, data={"agent": other_target}), _tag_event())
+    ctx = make_context(
+        _tag_event(SECONDARY, sender=other_sender, set_by=other_requester, data={"agent": other_target}), _tag_event()
+    )
 
     await hooks.notify_after_restart(ctx)
 
@@ -380,16 +393,9 @@ async def test_self_vouched_requester_rejected_by_core_fails_closed(
     ctx.logger.warning.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "duplicate",
-    [
-        pytest.param(_tag_event(state_key=NONCANONICAL_KEY, sender=BOB), id="spoofed-duplicate"),
-        pytest.param(RoomStateEvent(EVENT_TYPE, NONCANONICAL_KEY, CODE, {}), id="tombstone"),
-    ],
-)
 @pytest.mark.asyncio
-async def test_live_canonical_tag_ignores_noncanonical_spellings(make_context, duplicate) -> None:
-    ctx = make_context(_tag_event(), duplicate)
+async def test_live_canonical_tag_ignores_spoofed_noncanonical_duplicate(make_context) -> None:
+    ctx = make_context(_tag_event(), _tag_event(state_key=NONCANONICAL_KEY, sender=BOB))
 
     await hooks.notify_after_restart(ctx)
 
@@ -477,11 +483,12 @@ async def test_noncanonical_record_is_tombstoned_at_canonical_key(make_context) 
     assert ctx.put_room_state.await_args_list == [_clear_call()]
 
 
+@pytest.mark.parametrize("state_key", [_tag_key(), NONCANONICAL_KEY])
 @pytest.mark.asyncio
-async def test_noncanonical_tombstone_wins_without_canonical_slot_and_old_state_is_ignored(make_context) -> None:
+async def test_noncanonical_tombstone_wins_and_old_state_is_ignored(make_context, state_key) -> None:
     legacy_key = "$old"
     ctx = make_context(
-        _tag_event(state_key=NONCANONICAL_KEY),
+        _tag_event(state_key=state_key),
         RoomStateEvent(EVENT_TYPE, f" {NONCANONICAL_KEY}", CODE, {}),
         RoomStateEvent(EVENT_TYPE, _tag_key("$missing_date"), CODE, {"set_by": ALICE}),
         RoomStateEvent(EVENT_TYPE, legacy_key, CODE, {"tags": {PRIMARY: {"set_by": ALICE}}}),
@@ -502,6 +509,29 @@ async def test_non_object_content_is_not_a_tombstone(make_context) -> None:
 
     ctx.send_message.assert_awaited_once()
     assert ctx.put_room_state.await_args_list == [_clear_call()]
+
+
+@pytest.mark.parametrize(
+    ("tag", "fields"),
+    [
+        ("deploy-pending", {"set_at": "later"}),
+        ("deploy-pending", {"note": 5}),
+        ("deploy-pending", {"data": []}),
+        ("blocked", {"data": {"blocked_by": [""]}}),
+        ("waiting", {"data": {"waiting_on": " "}}),
+        ("priority", {"data": {"level": "urgent"}}),
+        ("due", {"data": {"deadline": "today"}}),
+        ("snoozed", {"data": {}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_malformed_configured_tag_record_does_not_wake(make_context, tag, fields) -> None:
+    ctx = make_context(_tag_event(tag, **fields), settings={"tag": tag})
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_not_awaited()
+    ctx.put_room_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -654,10 +684,12 @@ async def test_ready_hook_bounds_parallel_room_reads(make_context) -> None:
     assert 1 < peak <= 3
 
 
-@pytest.mark.parametrize(("requester", "admitted"), [(ALICE, True), (BOB, False)])
+@pytest.mark.parametrize(
+    ("author", "requester", "admitted"), [(CODE, ALICE, True), (CODE, BOB, False), (ALICE, ALICE, True)]
+)
 @pytest.mark.asyncio
-async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(
-    runtime, make_real_context, requester, admitted
+async def test_service_wake_preserves_requester_and_restrictions_at_real_ingress(
+    runtime, make_real_context, author, requester, admitted
 ) -> None:
     config, paths = runtime
     room = nio.MatrixRoom(ROOM, CODE)
@@ -665,7 +697,7 @@ async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(
         room.add_member(member, None, None)
     client = AsyncMock(spec=nio.AsyncClient, user_id=ROUTER, rooms={ROOM: room})
     client.room_send.return_value = nio.RoomSendResponse("$wake", ROOM)
-    tag = _tag_event(set_by=requester, note=f"not a wake for {OTHER}")
+    tag = _tag_event(sender=author, set_by=requester, note=f"not a wake for {OTHER}", data={"agent": "code"})
     ctx = make_real_context(
         tag,
         message_sender=build_hook_message_sender(
@@ -684,6 +716,10 @@ async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(
     assert content["m.mentions"] == {"user_ids": [CODE]}
     assert content[EXACT_MENTIONS_KEY] is True
     assert content["m.relates_to"]["event_id"] == THREAD
+    if author == CODE:
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": ["*"]}
+    else:
+        assert TURN_RESTRICTIONS_KEY not in content
     event = nio.RoomMessageText.from_dict(
         {"event_id": "$wake", "sender": ROUTER, "origin_server_ts": 1234567890, "content": content},
     )
@@ -701,4 +737,7 @@ async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(
     )
     facts = validator.classify(event, room_id=ROOM)
     assert facts.run_requester_id == requester
+    assert facts.restrictions.denies("slack:write") == (author == CODE)
+    assert facts.restrictions.denies("automation:write") == (author == CODE)
+    assert facts.restrictions.no_tools is False
     assert await validator.precheck_event(room, event, facts) is admitted
