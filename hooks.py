@@ -25,7 +25,6 @@ _ROOM_TIMEOUT_SECONDS = 10
 _ROOM_RETRY_TIMEOUT_SECONDS = 60
 _NOTE_LIMIT = 200
 type _SeenTag = tuple[str, RoomStateEvent, ThreadTagRecord]
-type _Wake = tuple[str, _SeenTag]
 
 
 def _acquire_restart_claim(claim_path: Path) -> int | None:
@@ -44,19 +43,28 @@ def _acquire_restart_claim(claim_path: Path) -> int | None:
     return fd
 
 
-async def _clear_restart_tag(ctx: AgentLifecycleContext, room_id: str, thread_id: str, seen: _SeenTag) -> bool:
-    """Tombstone a tag at its canonical key, as MindRoom does, unless that key changed since the scan."""
+def _canonical_key(thread_id: str, tag: str) -> str:
+    return json.dumps((thread_id, tag), separators=(",", ":"))
+
+
+async def _clear_restart_tag(
+    ctx: AgentLifecycleContext, room_id: str, thread_id: str, tag: str, seen: _SeenTag
+) -> bool:
+    """Tombstone an unchanged canonical tag or a noncanonical tag with no live canonical event."""
     state_key, event, _ = seen
     failure_message = "Failed to clear restart tag after notification"
+    canonical_key = _canonical_key(thread_id, tag)
     try:
-        canonical_key = json.dumps(parse_thread_tag_state_key(state_key), separators=(",", ":"))
         current = await ctx.query_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key=canonical_key)
-        # An empty/missing canonical key is expected when the scanned record lives under a noncanonical spelling.
-        if current != event.content and (current or state_key == canonical_key):
+        if state_key == canonical_key and current != event.content:
             msg = "Could not re-read restart tag; keeping it"
             if current is not None:
                 msg = "Restart tag changed since scan; leaving it"
             ctx.logger.info(msg, room_id=room_id, thread_id=thread_id)
+            return True
+        # A separately authored canonical event is not ours to clear, even with identical content.
+        if state_key != canonical_key and current:
+            ctx.logger.info("Canonical restart tag already exists; keeping it", room_id=room_id, thread_id=thread_id)
             return True
         if await ctx.put_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key=canonical_key, content={}):
             return True
@@ -67,12 +75,9 @@ async def _clear_restart_tag(ctx: AgentLifecycleContext, room_id: str, thread_id
     return False
 
 
-def _is_valid_requester(candidate: str, ctx: AgentLifecycleContext, entities: Mapping[str, ManagedEntity]) -> bool:
-    """Accept only human or configured bot MXIDs, never managed entity IDs."""
-    if not isinstance(candidate, str) or not candidate.startswith("@") or any(char.isspace() for char in candidate):
-        return False
-    localpart, _, domain = candidate.partition(":")
-    if len(localpart) <= 1 or not domain or candidate in entities:
+def _is_requester_candidate(candidate: str, ctx: AgentLifecycleContext, entities: Mapping[str, ManagedEntity]) -> bool:
+    """Screen out obvious legacy values; send_message authoritatively validates the requester."""
+    if not candidate.startswith("@") or len(candidate) <= 1 or candidate in entities:
         return False
     return candidate in ctx.config.bot_accounts or is_human_user(candidate, ctx.config, ctx.runtime_paths)
 
@@ -86,20 +91,9 @@ def _target_user_id(agent: object, sender: str, entities: Mapping[str, ManagedEn
     return sender if entity is not None and entity.kind in ("agent", "team") else None
 
 
-async def _post_restart(
-    ctx: AgentLifecycleContext, room_id: str, thread_id: str, wake: _Wake | None, entities: Mapping[str, ManagedEntity]
+async def _send_wake(
+    ctx: AgentLifecycleContext, room_id: str, thread_id: str, tag: str, record: ThreadTagRecord, target: str | None
 ) -> str | None:
-    if wake is None:
-        return await ctx.send_message(
-            room_id=room_id,
-            thread_id=thread_id,
-            text="🔄 Restart completed — the legacy restart tag had no verified Matrix requester to auto-resume.",
-            trigger_dispatch=False,
-            mentions=[],
-            extra_content={"msgtype": "m.notice"},
-        )
-    tag, (_, event, record) = wake
-    target = _target_user_id(record.data.get("agent"), event.sender, entities)
     address = f"{target}, " if target else ""
     text = f"🔄 Restart completed — {address}this thread's `{tag}` changes are now live."
     if note := " ".join((record.note or "").split()):
@@ -114,6 +108,70 @@ async def _post_restart(
         requester_id=record.set_by,
         mentions=[target] if target else [],
     )
+
+
+async def _notify_thread(
+    ctx: AgentLifecycleContext,
+    room_id: str,
+    thread_id: str,
+    candidates: list[tuple[str, _SeenTag]],
+    entities: Mapping[str, ManagedEntity],
+) -> bool:
+    """Try ordered candidates until one wake is sent, then clear only covered tags."""
+    wake_for: tuple[str, str | None] | None = None
+    rejected: set[str] = set()
+    clearable: dict[str, _SeenTag] = {}
+    for tag, seen in candidates:
+        _, event, record = seen
+        managed = event.sender in entities
+        requester = record.set_by
+        route = None
+        if (
+            (managed or event.sender == requester)
+            and requester not in rejected
+            and _is_requester_candidate(requester, ctx, entities)
+        ):
+            target = _target_user_id(record.data.get("agent"), event.sender, entities)
+            route = (requester, target)
+            if wake_for is None:
+                try:
+                    event_id = await _send_wake(ctx, room_id, thread_id, tag, record, target)
+                except ValueError:
+                    # Core rejected this requester before sending. Only managed tags can fall back to legacy.
+                    rejected.add(requester)
+                    route = None
+                else:
+                    if not event_id:
+                        ctx.logger.warning("Failed to notify thread", room_id=room_id, thread_id=thread_id)
+                        return False
+                    wake_for = route
+        if route is None and not managed:
+            ctx.logger.warning(
+                "Ignoring untrusted restart tag", room_id=room_id, thread_id=thread_id, tag=tag, sender=event.sender
+            )
+        elif route is None or route == wake_for:
+            clearable.setdefault(tag, seen)  # Clear each logical tag once, preferring its canonical candidate.
+
+    if not clearable:
+        return False
+    if wake_for is None:
+        event_id = await ctx.send_message(
+            room_id=room_id,
+            thread_id=thread_id,
+            text="🔄 Restart completed — the legacy restart tag had no verified Matrix requester to auto-resume.",
+            trigger_dispatch=False,
+            mentions=[],
+            extra_content={"msgtype": "m.notice"},
+        )
+        if not event_id:
+            ctx.logger.warning("Failed to notify thread", room_id=room_id, thread_id=thread_id)
+            return False
+
+    cleared = [await _clear_restart_tag(ctx, room_id, thread_id, tag, seen) for tag, seen in clearable.items()]
+    if all(cleared):
+        ctx.logger.info("Notified pending-restart thread", room_id=room_id, thread_id=thread_id)
+        return True
+    return False
 
 
 async def _notify_room_threads(
@@ -138,8 +196,8 @@ async def _notify_room_threads(
         ctx.logger.warning("Failed to query room state", room_id=room_id, exc_info=True)
         return 0
 
-    # Mirror MindRoom's room snapshot: valid records per parsed (thread, tag); any `{}` tombstone wins.
-    records: dict[str, dict[str, _SeenTag]] = {}
+    # Any `{}` tombstone wins for the parsed pair, but live spellings carry separate provenance.
+    records: dict[str, dict[str, list[_SeenTag]]] = {}
     tombstones: set[tuple[str, str]] = set()
     for state_key, event in (tag_states or {}).items():
         pair = parse_thread_tag_state_key(state_key)
@@ -149,43 +207,17 @@ async def _notify_room_threads(
         if not event.content:
             tombstones.add(pair)
         elif (record := parse_thread_tag_record(tag, event.content)) is not None:
-            records.setdefault(thread_id, {})[tag] = (state_key, event, record)
+            records.setdefault(thread_id, {}).setdefault(tag, []).append((state_key, event, record))
 
     notified = 0
     for thread_id, by_tag in records.items():
-        wake: _Wake | None = None
-        clearable = []
+        candidates: list[tuple[str, _SeenTag]] = []
         for tag in pending_tags:
-            seen = by_tag.get(tag)
-            if seen is None or (thread_id, tag) in tombstones:
-                continue
-            _, event, record = seen
-            managed = event.sender in entities
-            if (managed or event.sender == record.set_by) and _is_valid_requester(record.set_by, ctx, entities):
-                wake = wake or (tag, seen)
-            elif not managed:
-                ctx.logger.warning(
-                    "Ignoring untrusted restart tag",
-                    room_id=room_id,
-                    thread_id=thread_id,
-                    tag=tag,
-                    sender=event.sender,
-                )
-                continue
-            clearable.append(seen)
-        if not clearable:
-            continue
-        try:
-            event_id = await _post_restart(ctx, room_id, thread_id, wake, entities)
-        except ValueError:
-            ctx.logger.warning("Restart notification rejected", room_id=room_id, thread_id=thread_id, exc_info=True)
-            continue
-        if not event_id:
-            ctx.logger.warning("Failed to notify thread", room_id=room_id, thread_id=thread_id)
-            continue
-        cleared = [await _clear_restart_tag(ctx, room_id, thread_id, seen) for seen in clearable]
-        if all(cleared):
-            ctx.logger.info("Notified pending-restart thread", room_id=room_id, thread_id=thread_id)
+            if (thread_id, tag) not in tombstones and (seen_tags := by_tag.get(tag)):
+                canonical_key = _canonical_key(thread_id, tag)
+                seen_tags.sort(key=lambda seen, key=canonical_key: seen[0] != key)
+                candidates.extend((tag, seen) for seen in seen_tags)
+        if await _notify_thread(ctx, room_id, thread_id, candidates, entities):
             notified += 1
     return notified
 

@@ -20,6 +20,8 @@ from mindroom.entity_resolution import current_entity_id, persist_offline_entity
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.matrix.identity import managed_account_key
+from mindroom.matrix.state import update_matrix_state
 from mindroom.plugin_api import EVENT_BOT_READY, AgentLifecycleContext, RoomStateEvent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
 
@@ -34,6 +36,7 @@ OTHER = "@mindroom_other:localhost"
 TEAM = "@mindroom_squad:localhost"
 ROUTER = "@mindroom_router:localhost"
 BOT = "@builder:localhost"
+RETIRED = "@former_builder:localhost"
 EVENT_TYPE = "com.mindroom.thread.tags"
 
 
@@ -125,6 +128,44 @@ def make_context(tmp_path: Path, runtime):
     return make
 
 
+@pytest.fixture
+def make_real_context(runtime):
+    config, paths = runtime
+
+    def make(*events: RoomStateEvent, message_sender) -> AgentLifecycleContext:
+        contents = {event.state_key: event.content for event in events}
+        return AgentLifecycleContext(
+            EVENT_BOT_READY,
+            config,
+            paths,
+            "restart",
+            plugin_name="restart-notify",
+            entity_name="router",
+            entity_type="router",
+            rooms=(ROOM,),
+            joined_room_ids=(ROOM,),
+            matrix_user_id=ROUTER,
+            room_state_events_querier=AsyncMock(return_value={event.state_key: event for event in events}),
+            room_state_querier=AsyncMock(side_effect=lambda _room, _type, key: contents.get(key)),
+            room_state_putter=AsyncMock(return_value=True),
+            message_sender=message_sender,
+            logger=MagicMock(),
+        )
+
+    return make
+
+
+@pytest.fixture(params=["@alice:bad!host", RETIRED])
+def rejected_requester(request, runtime) -> str:
+    if request.param == RETIRED:
+        _, paths = runtime
+        update_matrix_state(
+            paths,
+            lambda state: state.add_account(managed_account_key("retired"), "former_builder", None, domain="localhost"),
+        )
+    return request.param
+
+
 def _clear_call(tag: str = PRIMARY):
     return call(ROOM, EVENT_TYPE, state_key=_tag_key(tag=tag), content={})
 
@@ -203,20 +244,19 @@ async def test_configured_bot_can_self_vouch(make_context) -> None:
     assert ctx.send_message.await_args.kwargs["mentions"] == []
 
 
-@pytest.mark.parametrize(("sender", "set_by"), [("@mallory:localhost", ALICE), ("@:localhost", "@:localhost")])
 @pytest.mark.asyncio
-async def test_untrusted_tag_warns_without_sending_or_clearing(make_context, sender, set_by) -> None:
-    ctx = make_context(_tag_event(sender=sender, set_by=set_by))
+async def test_untrusted_tag_warns_without_sending_or_clearing(make_context) -> None:
+    ctx = make_context(_tag_event(sender=BOB, set_by=ALICE))
 
     await hooks.notify_after_restart(ctx)
 
     ctx.logger.warning.assert_called_once()
-    assert ctx.logger.warning.call_args.kwargs["sender"] == sender
+    assert ctx.logger.warning.call_args.kwargs["sender"] == BOB
     ctx.send_message.assert_not_awaited()
     ctx.put_room_state.assert_not_awaited()
 
 
-@pytest.mark.parametrize("set_by", ["code", CODE, "@alice", "@alice:", "@a lice:localhost"])
+@pytest.mark.parametrize("set_by", ["code", CODE])
 @pytest.mark.asyncio
 async def test_legacy_managed_tag_posts_one_non_waking_notice_and_clears(make_context, set_by) -> None:
     ctx = make_context(
@@ -245,7 +285,7 @@ async def test_legacy_managed_tag_posts_one_non_waking_notice_and_clears(make_co
     [
         ("@mallory:localhost", ALICE, SECONDARY, [SECONDARY]),
         (CODE, "code", SECONDARY, [PRIMARY, SECONDARY]),
-        (CODE, ALICE, PRIMARY, [PRIMARY, SECONDARY]),
+        (CODE, BOB, PRIMARY, [PRIMARY, SECONDARY]),
     ],
 )
 @pytest.mark.asyncio
@@ -257,7 +297,7 @@ async def test_first_vouched_alias_wins_and_only_trusted_aliases_clear(
     cleared_tags,
 ) -> None:
     ctx = make_context(
-        _tag_event(SECONDARY, sender=OTHER, set_by=BOB),
+        _tag_event(SECONDARY, sender=OTHER, set_by=BOB, data={"agent": "code"}),
         _tag_event(sender=primary_sender, set_by=primary_requester),
         _tag_event("keep-me"),
     )
@@ -267,10 +307,106 @@ async def test_first_vouched_alias_wins_and_only_trusted_aliases_clear(
     ctx.send_message.assert_awaited_once()
     wake = ctx.send_message.await_args.kwargs
     assert f"`{waking_tag}`" in wake["text"]
-    assert wake["mentions"] == ([CODE] if waking_tag == PRIMARY else [OTHER])
-    assert wake["requester_id"] == (ALICE if waking_tag == PRIMARY else BOB)
+    assert wake["mentions"] == [CODE]
+    assert wake["requester_id"] == BOB
     assert ctx.put_room_state.await_args_list == [_clear_call(tag) for tag in cleared_tags]
     assert ctx.logger.warning.call_count == (primary_sender != CODE)
+
+
+@pytest.mark.parametrize(("other_requester", "other_target"), [(BOB, "code"), (ALICE, "other")])
+@pytest.mark.asyncio
+async def test_wake_does_not_clear_an_alias_for_another_requester_or_target(
+    make_context, other_requester, other_target
+) -> None:
+    ctx = make_context(_tag_event(SECONDARY, set_by=other_requester, data={"agent": other_target}), _tag_event())
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert ctx.send_message.await_args.kwargs["requester_id"] == ALICE
+    assert ctx.send_message.await_args.kwargs["mentions"] == [CODE]
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
+
+
+@pytest.mark.parametrize("has_fallback", [False, True])
+@pytest.mark.asyncio
+async def test_managed_requester_rejected_by_core_is_legacy(
+    make_real_context, rejected_requester, has_fallback
+) -> None:
+    sender = AsyncMock(return_value="$restart-notice")
+    tags = [_tag_event(set_by=rejected_requester)]
+    if has_fallback:
+        tags.append(_tag_event(SECONDARY, sender=OTHER))
+    ctx = make_real_context(*tags, message_sender=sender)
+
+    await hooks.notify_after_restart(ctx)
+
+    sender.assert_awaited_once()  # The rejected request never makes it to the actual sender.
+    _, text, _, _, content = sender.await_args.args
+    assert sender.await_args.kwargs["trigger_dispatch"] is has_fallback
+    assert sender.await_args.kwargs["mentions"] == ([OTHER] if has_fallback else [])
+    if has_fallback:
+        assert f"`{SECONDARY}`" in text
+        assert content[ORIGINAL_SENDER_KEY] == ALICE
+    else:
+        assert "no verified Matrix requester" in text
+        assert content["msgtype"] == "m.notice"
+        assert ORIGINAL_SENDER_KEY not in content
+    expected_keys = [call(ROOM, EVENT_TYPE, tag.state_key, {}) for tag in tags]
+    assert ctx.room_state_putter.await_args_list == expected_keys
+
+
+@pytest.mark.parametrize("has_fallback", [False, True])
+@pytest.mark.asyncio
+async def test_self_vouched_requester_rejected_by_core_fails_closed(
+    make_real_context, rejected_requester, has_fallback
+) -> None:
+    sender = AsyncMock(return_value="$restart-notice")
+    tags = [_tag_event(sender=rejected_requester, set_by=rejected_requester)]
+    if has_fallback:
+        tags.append(_tag_event(SECONDARY, sender=OTHER))
+    ctx = make_real_context(*tags, message_sender=sender)
+
+    await hooks.notify_after_restart(ctx)
+
+    if has_fallback:
+        sender.assert_awaited_once()
+        assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == ALICE
+        assert ctx.room_state_putter.await_args_list == [call(ROOM, EVENT_TYPE, _tag_key(tag=SECONDARY), {})]
+    else:
+        sender.assert_not_awaited()
+        ctx.room_state_putter.assert_not_awaited()
+    ctx.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("duplicate_sender", [BOB, OTHER])
+@pytest.mark.asyncio
+async def test_noncanonical_duplicate_cannot_shadow_trusted_canonical_candidate(make_context, duplicate_sender) -> None:
+    duplicate = _tag_event(state_key=json.dumps([THREAD, PRIMARY]), sender=duplicate_sender)
+    ctx = make_context(_tag_event(), duplicate)
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert ctx.send_message.await_args.kwargs["mentions"] == [CODE]
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
+    assert ctx.logger.warning.call_count == (duplicate_sender == BOB)
+
+
+@pytest.mark.asyncio
+async def test_noncanonical_candidate_cannot_clear_untrusted_canonical_event_with_same_content(make_context) -> None:
+    canonical = _tag_event(sender=BOB)
+    noncanonical = _tag_event(state_key=json.dumps([THREAD, PRIMARY]))
+    assert canonical.content == noncanonical.content
+    ctx = make_context(canonical, noncanonical)
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert ctx.send_message.await_args.kwargs["mentions"] == [CODE]
+    ctx.query_room_state.assert_awaited_once_with(ROOM, EVENT_TYPE, state_key=_tag_key())
+    ctx.put_room_state.assert_not_awaited()
+    ctx.logger.warning.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -349,14 +485,13 @@ async def test_non_object_content_is_not_a_tombstone(make_context) -> None:
     assert ctx.put_room_state.await_args_list == [_clear_call()]
 
 
-@pytest.mark.parametrize("failure", [None, ValueError("rejected requester")])
 @pytest.mark.asyncio
-async def test_failed_notification_keeps_tags_and_continues_to_next_thread(make_context, failure) -> None:
+async def test_failed_notification_keeps_tags_and_continues_to_next_thread(make_context) -> None:
     ctx = make_context(
         _tag_event(),
-        _tag_event(SECONDARY, set_by="code"),
+        _tag_event(SECONDARY, sender=OTHER),
         _tag_event(thread_id="$next"),
-        send_message=AsyncMock(side_effect=[failure, "$next-wake"]),
+        send_message=AsyncMock(side_effect=[None, "$next-wake"]),
     )
 
     await hooks.notify_after_restart(ctx)
@@ -502,7 +637,9 @@ async def test_ready_hook_bounds_parallel_room_reads(make_context) -> None:
 
 @pytest.mark.parametrize(("requester", "admitted"), [(ALICE, True), (BOB, False)])
 @pytest.mark.asyncio
-async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(runtime, requester, admitted) -> None:
+async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(
+    runtime, make_real_context, requester, admitted
+) -> None:
     config, paths = runtime
     room = nio.MatrixRoom(ROOM, CODE)
     for member in (CODE, ROUTER, OTHER, ALICE, BOB):
@@ -510,20 +647,8 @@ async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(run
     client = AsyncMock(spec=nio.AsyncClient, user_id=ROUTER, rooms={ROOM: room})
     client.room_send.return_value = nio.RoomSendResponse("$wake", ROOM)
     tag = _tag_event(set_by=requester, note=f"not a wake for {OTHER}")
-    ctx = AgentLifecycleContext(
-        EVENT_BOT_READY,
-        config,
-        paths,
-        "restart",
-        plugin_name="restart-notify",
-        entity_name="router",
-        entity_type="router",
-        rooms=(ROOM,),
-        joined_room_ids=(ROOM,),
-        matrix_user_id=ROUTER,
-        room_state_events_querier=AsyncMock(return_value={tag.state_key: tag}),
-        room_state_querier=AsyncMock(return_value=tag.content),
-        room_state_putter=AsyncMock(return_value=True),
+    ctx = make_real_context(
+        tag,
         message_sender=build_hook_message_sender(
             client,
             config,
