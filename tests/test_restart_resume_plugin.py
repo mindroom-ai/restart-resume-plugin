@@ -1,4 +1,3 @@
-# ruff: noqa: INP001
 """Behavior tests for restart-resume plugin."""
 
 from __future__ import annotations
@@ -6,17 +5,36 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
-import os
 import sys
 from importlib import util
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call
 
+import nio
 import pytest
-
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.constants import EXACT_MENTIONS_KEY, ORIGINAL_SENDER_KEY, resolve_runtime_paths
+from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.hooks.decorators import get_hook_metadata
-from mindroom.plugin_api import EVENT_BOT_READY
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.plugin_api import EVENT_BOT_READY, AgentLifecycleContext, RoomStateEvent
+from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
+
+ROOM = "!room:localhost"
+THREAD = "$pending"
+PRIMARY = "pending-restart"
+SECONDARY = "restart-pending"
+ALICE = "@alice:localhost"
+BOB = "@bob:localhost"
+CODE = "@mindroom_code:localhost"
+OTHER = "@mindroom_other:localhost"
+TEAM = "@mindroom_squad:localhost"
+ROUTER = "@mindroom_router:localhost"
+BOT = "@builder:localhost"
+EVENT_TYPE = "com.mindroom.thread.tags"
 
 
 def _load_hooks_module() -> ModuleType:
@@ -34,25 +52,84 @@ def _load_hooks_module() -> ModuleType:
 hooks = _load_hooks_module()
 
 
-def _tag_key(thread_id: str, tag: str) -> str:
-    """Build MindRoom's per-tag thread-tag state key."""
+def _tag_key(thread_id: str = THREAD, tag: str = PRIMARY) -> str:
     return json.dumps([thread_id, tag], separators=(",", ":"))
 
 
-_RECORD = {"set_by": "code", "set_at": "2026-11-19T00:00:00Z"}
+def _tag_event(
+    tag: str = PRIMARY,
+    thread_id: str = THREAD,
+    *,
+    state_key: str | None = None,
+    sender: str = CODE,
+    set_by: str = ALICE,
+    **fields: object,
+) -> RoomStateEvent:
+    record = {"set_by": set_by, "set_at": "2026-11-19T00:00:00Z", **fields}
+    return RoomStateEvent(EVENT_TYPE, state_key or _tag_key(thread_id, tag), sender, record)
 
 
-def _room_state(states: dict[str, dict[str, object]]) -> AsyncMock:
-    """Mock the hook querier: all events without a state key, one event's content with it."""
+@pytest.fixture
+def runtime(tmp_path: Path):
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"MATRIX_HOMESERVER": "http://localhost:8008", "MINDROOM_NAMESPACE": ""},
+    )
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {
+                "code": {
+                    "display_name": "Code",
+                    "access": {"users": [ALICE], "current_room_members": False, "members_of_rooms": []},
+                },
+                "other": {"display_name": "Other"},
+            },
+            "teams": {"squad": {"display_name": "Squad", "role": "Test team", "agents": ["code", "other"]}},
+            "bot_accounts": [BOT],
+        },
+        paths,
+    )
+    persist_offline_entity_accounts(config, paths)
+    return config, paths
 
-    async def query(_room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        return states if state_key is None else states.get(state_key)
 
-    return AsyncMock(side_effect=query)
+@pytest.fixture
+def make_context(tmp_path: Path, runtime):
+    config, paths = runtime
+
+    def make(*events: RoomStateEvent, **overrides: object) -> SimpleNamespace:
+        states = {event.state_key: event for event in events}
+
+        def read_content(_room_id: str, _type: str, *, state_key: str) -> dict[str, object] | None:
+            event = states.get(state_key)
+            return event.content if event else None
+
+        return SimpleNamespace(
+            **{
+                "config": config,
+                "runtime_paths": paths,
+                "state_root": tmp_path,
+                "settings": {},
+                "joined_room_ids": (ROOM,),
+                "room_state_events_querier": object(),
+                "query_room_state_events": AsyncMock(return_value=states),
+                "query_room_state": AsyncMock(side_effect=read_content),
+                "send_message": AsyncMock(return_value="$restart-notice"),
+                "put_room_state": AsyncMock(return_value=True),
+                "logger": MagicMock(),
+                **overrides,
+            },
+        )
+
+    return make
+
+
+def _clear_call(tag: str = PRIMARY):
+    return call(ROOM, EVENT_TYPE, state_key=_tag_key(tag=tag), content={})
 
 
 def test_hook_metadata_is_service_scoped() -> None:
-    """Restart scan should run once at service startup."""
     metadata = get_hook_metadata(hooks.notify_after_restart)
 
     assert metadata is not None
@@ -65,437 +142,350 @@ def test_hook_metadata_is_service_scoped() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_thread_is_notified_and_both_aliases_are_cleared() -> None:
-    """One notification per thread; each restart alias is tombstoned and unrelated tags are untouched."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {
-                _tag_key("$pending", "pending-restart"): {"set_by": "code", "set_at": "2026-11-19T00:00:00Z"},
-                _tag_key("$pending", "restart-pending"): {"set_by": "code", "set_at": "2026-11-19T00:00:00Z"},
-                _tag_key("$pending", "keep-me"): {"set_by": "user", "set_at": "2026-11-19T00:00:00Z"},
-                _tag_key("$untouched", "keep-me"): {"set_by": "user", "set_at": "2026-11-19T00:00:00Z"},
-            },
-        ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
+async def test_agent_vouches_for_wake_targeting_itself_and_quotes_note(make_context) -> None:
+    ctx = make_context(_tag_event(note=f"  Check\n\t@other:localhost  {'x' * 200}\t"))
 
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
+    await hooks.notify_after_restart(ctx)
 
-    assert notified == 1
+    ctx.query_room_state_events.assert_awaited_once_with(ROOM, EVENT_TYPE)
     ctx.send_message.assert_awaited_once_with(
-        room_id="!room:localhost",
-        text="🔄 Restart completed — this thread's `pending-restart` changes are now live.",
-        thread_id="$pending",
+        room_id=ROOM,
+        text=f"🔄 Restart completed — {CODE}, this thread's `pending-restart` changes are now live."
+        f"\n> Check @other:localhost {'x' * 176}…",
+        thread_id=THREAD,
         trigger_dispatch=True,
+        requester_id=ALICE,
+        mentions=[CODE],
     )
-    assert ctx.put_room_state.await_args_list == [
-        call(
-            "!room:localhost",
-            hooks.THREAD_TAGS_EVENT_TYPE,
-            state_key=_tag_key("$pending", "pending-restart"),
-            content={},
-        ),
-        call(
-            "!room:localhost",
-            hooks.THREAD_TAGS_EVENT_TYPE,
-            state_key=_tag_key("$pending", "restart-pending"),
-            content={},
-        ),
-    ]
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
+
+
+@pytest.mark.parametrize(
+    ("sender", "agent", "target"),
+    [
+        (CODE, " other ", OTHER),
+        (CODE, OTHER, OTHER),
+        (CODE, "squad", TEAM),
+        (CODE, "router", CODE),
+        (CODE, ROUTER, CODE),
+        (CODE, "unknown", CODE),
+        (CODE, ["other"], CODE),
+        (ROUTER, "unknown", None),
+        (ALICE, "unknown", None),
+        (ALICE, "other", OTHER),
+    ],
+)
+@pytest.mark.asyncio
+async def test_wake_uses_requested_agent_or_team_then_tagging_agent(make_context, sender, agent, target) -> None:
+    ctx = make_context(_tag_event(sender=sender, data={"agent": agent}, note=" \t "))
+
+    await hooks.notify_after_restart(ctx)
+
+    address = f"{target}, " if target is not None else ""
+    ctx.send_message.assert_awaited_once_with(
+        room_id=ROOM,
+        text=f"🔄 Restart completed — {address}this thread's `pending-restart` changes are now live.",
+        thread_id=THREAD,
+        trigger_dispatch=True,
+        requester_id=ALICE,
+        mentions=[target] if target is not None else [],
+    )
 
 
 @pytest.mark.asyncio
-async def test_tag_re_added_after_scan_is_not_erased() -> None:
-    """A restart tag re-set between scan and clear (new set_at) must survive for the next restart."""
-    key = _tag_key("$pending", "pending-restart")
-    scanned = {key: {"set_by": "code", "set_at": "2026-11-19T00:00:00Z"}}
-    re_added = {"set_by": "agent", "set_at": "2026-11-19T00:05:00Z"}
+async def test_configured_bot_can_self_vouch(make_context) -> None:
+    ctx = make_context(_tag_event(sender=BOT, set_by=BOT))
 
-    async def query(_room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        return scanned if state_key is None else re_added
+    await hooks.notify_after_restart(ctx)
 
-    ctx = SimpleNamespace(
-        query_room_state=AsyncMock(side_effect=query),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
+    ctx.send_message.assert_awaited_once()
+    assert ctx.send_message.await_args.kwargs["requester_id"] == BOT
+    assert ctx.send_message.await_args.kwargs["mentions"] == []
+
+
+@pytest.mark.parametrize(("sender", "set_by"), [("@mallory:localhost", ALICE), ("@:localhost", "@:localhost")])
+@pytest.mark.asyncio
+async def test_untrusted_tag_warns_without_sending_or_clearing(make_context, sender, set_by) -> None:
+    ctx = make_context(_tag_event(sender=sender, set_by=set_by))
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.logger.warning.assert_called_once()
+    assert ctx.logger.warning.call_args.kwargs["sender"] == sender
+    ctx.send_message.assert_not_awaited()
+    ctx.put_room_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize("set_by", ["code", CODE, "@alice", "@alice:", "@a lice:localhost"])
+@pytest.mark.asyncio
+async def test_legacy_managed_tag_posts_one_non_waking_notice_and_clears(make_context, set_by) -> None:
+    ctx = make_context(
+        _tag_event(set_by=set_by),
+        _tag_event(SECONDARY, set_by=set_by),
+        _tag_event("keep-me"),
     )
 
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
+    await hooks.notify_after_restart(ctx)
 
-    assert notified == 1
     ctx.send_message.assert_awaited_once()
+    notice = ctx.send_message.await_args.kwargs
+    assert "no verified Matrix requester" in notice["text"]
+    assert {key: value for key, value in notice.items() if key != "text"} == {
+        "room_id": ROOM,
+        "thread_id": THREAD,
+        "trigger_dispatch": False,
+        "mentions": [],
+        "extra_content": {"msgtype": "m.notice"},
+    }
+    assert ctx.put_room_state.await_args_list == [_clear_call(), _clear_call(SECONDARY)]
+
+
+@pytest.mark.parametrize(
+    ("primary_sender", "primary_requester", "waking_tag", "cleared_tags"),
+    [
+        ("@mallory:localhost", ALICE, SECONDARY, [SECONDARY]),
+        (CODE, "code", SECONDARY, [PRIMARY, SECONDARY]),
+        (CODE, ALICE, PRIMARY, [PRIMARY, SECONDARY]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_first_vouched_alias_wins_and_only_trusted_aliases_clear(
+    make_context,
+    primary_sender,
+    primary_requester,
+    waking_tag,
+    cleared_tags,
+) -> None:
+    ctx = make_context(
+        _tag_event(SECONDARY, sender=OTHER, set_by=BOB),
+        _tag_event(sender=primary_sender, set_by=primary_requester),
+        _tag_event("keep-me"),
+    )
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    wake = ctx.send_message.await_args.kwargs
+    assert f"`{waking_tag}`" in wake["text"]
+    assert wake["mentions"] == ([CODE] if waking_tag == PRIMARY else [OTHER])
+    assert wake["requester_id"] == (ALICE if waking_tag == PRIMARY else BOB)
+    assert ctx.put_room_state.await_args_list == [_clear_call(tag) for tag in cleared_tags]
+    assert ctx.logger.warning.call_count == (primary_sender != CODE)
+
+
+@pytest.mark.asyncio
+async def test_legacy_notice_does_not_clear_spoofed_alias(make_context) -> None:
+    ctx = make_context(_tag_event(sender=BOB), _tag_event(SECONDARY, set_by="code"))
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert ctx.send_message.await_args.kwargs["trigger_dispatch"] is False
+    assert ctx.put_room_state.await_args_list == [_clear_call(SECONDARY)]
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+@pytest.mark.asyncio
+async def test_fresh_canonical_re_tag_is_not_erased_by_cleanup(make_context, canonical) -> None:
+    state_key = _tag_key() if canonical else json.dumps([THREAD, PRIMARY])
+    scanned = _tag_event(state_key=state_key)
+    fresh = {**scanned.content, "set_at": "2026-11-19T00:05:00Z"}
+    ctx = make_context(scanned, query_room_state=AsyncMock(return_value=fresh))
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    ctx.query_room_state.assert_awaited_once_with(ROOM, EVENT_TYPE, state_key=_tag_key())
     ctx.put_room_state.assert_not_awaited()
     ctx.logger.warning.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_record_mindroom_rejects_is_not_a_live_tag() -> None:
-    """A non-empty record MindRoom would drop (no set_at) must not wake or clear the thread."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state({_tag_key("$pending", "pending-restart"): {"set_by": "code"}}),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
+async def test_unreadable_canonical_tag_is_kept_with_distinct_log(make_context) -> None:
+    ctx = make_context(_tag_event(), query_room_state=AsyncMock(return_value=None))
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.put_room_state.assert_not_awaited()
+    ctx.logger.info.assert_any_call("Could not re-read restart tag; keeping it", room_id=ROOM, thread_id=THREAD)
+
+
+@pytest.mark.asyncio
+async def test_noncanonical_record_is_tombstoned_at_canonical_key(make_context) -> None:
+    ctx = make_context(_tag_event(state_key=json.dumps([THREAD, PRIMARY])))
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.query_room_state.assert_awaited_once_with(ROOM, EVENT_TYPE, state_key=_tag_key())
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
+
+
+@pytest.mark.asyncio
+async def test_tombstone_wins_across_key_spellings_and_malformed_records_are_ignored(make_context) -> None:
+    legacy_key = "$old"
+    ctx = make_context(
+        _tag_event(state_key=json.dumps(["$a", PRIMARY])),
+        RoomStateEvent(EVENT_TYPE, _tag_key("$a"), CODE, {}),
+        _tag_event(thread_id="$b"),
+        RoomStateEvent(EVENT_TYPE, json.dumps(["$b", PRIMARY]), CODE, {}),
+        RoomStateEvent(EVENT_TYPE, _tag_key("$missing_date"), CODE, {"set_by": ALICE}),
+        RoomStateEvent(EVENT_TYPE, legacy_key, CODE, {"tags": {PRIMARY: {"set_by": ALICE}}}),
     )
 
-    assert await hooks._notify_room_threads(ctx, "!room:localhost") == 0
+    await hooks.notify_after_restart(ctx)
+
     ctx.send_message.assert_not_awaited()
     ctx.put_room_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_tombstone_matches_parsed_pair_not_raw_key() -> None:
-    """A `{}` at any key spelling of (thread, tag) removes the tag, whichever spelling holds the record."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {
-                json.dumps(["$a", "pending-restart"]): _RECORD,
-                _tag_key("$a", "pending-restart"): {},
-                _tag_key("$b", "pending-restart"): _RECORD,
-                json.dumps(["$b", "pending-restart"]): {},
-            },
-        ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
+async def test_non_object_content_is_not_a_tombstone(make_context) -> None:
+    malformed = RoomStateEvent(EVENT_TYPE, json.dumps([THREAD, PRIMARY]), CODE, [])  # type: ignore[arg-type]
+    ctx = make_context(_tag_event(), malformed)
 
-    assert await hooks._notify_room_threads(ctx, "!room:localhost") == 0
-    ctx.send_message.assert_not_awaited()
-    ctx.put_room_state.assert_not_awaited()
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
 
 
+@pytest.mark.parametrize("failure", [None, ValueError("rejected requester")])
 @pytest.mark.asyncio
-async def test_non_canonical_key_record_is_tombstoned_at_canonical_key() -> None:
-    """Clearing re-reads the observed key and writes `{}` at the canonical key, as MindRoom's removal does."""
-    spaced_key = json.dumps(["$pending", "pending-restart"])
-    ctx = SimpleNamespace(
-        query_room_state=_room_state({spaced_key: _RECORD}),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
+async def test_failed_notification_keeps_tags_and_continues_to_next_thread(make_context, failure) -> None:
+    ctx = make_context(
+        _tag_event(),
+        _tag_event(SECONDARY, set_by="code"),
+        _tag_event(thread_id="$next"),
+        send_message=AsyncMock(side_effect=[failure, "$next-wake"]),
     )
 
-    assert await hooks._notify_room_threads(ctx, "!room:localhost") == 1
-    ctx.query_room_state.assert_awaited_with(
-        "!room:localhost",
-        hooks.THREAD_TAGS_EVENT_TYPE,
-        state_key=_tag_key("$pending", "pending-restart"),
-    )
-    ctx.put_room_state.assert_awaited_once_with(
-        "!room:localhost",
-        hooks.THREAD_TAGS_EVENT_TYPE,
-        state_key=_tag_key("$pending", "pending-restart"),
-        content={},
-    )
+    await hooks.notify_after_restart(ctx)
+
+    assert ctx.send_message.await_count == 2
+    assert ctx.put_room_state.await_args_list == [call(ROOM, EVENT_TYPE, state_key=_tag_key("$next"), content={})]
+    ctx.logger.warning.assert_called_once()
 
 
+@pytest.mark.parametrize(("failure", "reason"), [(False, "false_result"), (RuntimeError("unavailable"), "exception")])
 @pytest.mark.asyncio
-async def test_fresh_canonical_re_tag_is_not_erased_by_noncanonical_cleanup() -> None:
-    """A re-tag MindRoom writes at the canonical key after a noncanonical scan must survive the clear."""
-    scanned = {json.dumps(["$pending", "pending-restart"]): _RECORD}
-    fresh = {"set_by": "agent", "set_at": "2026-11-19T00:05:00Z"}
+async def test_failed_state_clear_is_not_counted_as_notified(make_context, failure, reason) -> None:
+    ctx = make_context(_tag_event(), put_room_state=AsyncMock(side_effect=[failure]))
 
-    async def query(_room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        if state_key is None:
-            return scanned
-        return fresh if state_key == _tag_key("$pending", "pending-restart") else _RECORD
+    await hooks.notify_after_restart(ctx)
 
-    ctx = SimpleNamespace(
-        query_room_state=AsyncMock(side_effect=query),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
-
-    assert await hooks._notify_room_threads(ctx, "!room:localhost") == 1
-    ctx.put_room_state.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_unreadable_tag_is_kept_with_distinct_log() -> None:
-    """A failed re-read keeps the tag and says so, rather than claiming it changed."""
-
-    async def query(_room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        return {_tag_key("$pending", "pending-restart"): _RECORD} if state_key is None else None
-
-    ctx = SimpleNamespace(
-        query_room_state=AsyncMock(side_effect=query),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
-
-    await hooks._notify_room_threads(ctx, "!room:localhost")
-
-    ctx.put_room_state.assert_not_awaited()
-    ctx.logger.info.assert_any_call(
-        "Could not re-read restart tag; keeping it",
-        room_id="!room:localhost",
-        thread_id="$pending",
-    )
-
-
-@pytest.mark.asyncio
-async def test_tombstoned_and_legacy_tag_state_is_ignored() -> None:
-    """Removed tags (empty content) and the old per-thread format should not wake threads."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {
-                _tag_key("$removed", "pending-restart"): {},
-                "$legacy": {"tags": {"pending-restart": {"set_by": "code"}}},
-            },
-        ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
-
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
-
-    assert notified == 0
-    ctx.send_message.assert_not_awaited()
-    ctx.put_room_state.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_failed_notification_keeps_pending_tag() -> None:
-    """Failed send should leave state intact for next restart."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {_tag_key("$pending", "restart-pending"): _RECORD},
-        ),
-        send_message=AsyncMock(return_value=None),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
-
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
-
-    assert notified == 0
-    ctx.put_room_state.assert_not_awaited()
-    ctx.logger.warning.assert_called_once_with(
-        "Failed to notify thread",
-        room_id="!room:localhost",
-        thread_id="$pending",
-    )
-
-
-@pytest.mark.asyncio
-async def test_failed_state_clear_is_not_counted_as_notified() -> None:
-    """Failed tag removal should not report a completed restart notification."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {_tag_key("$pending", "pending-restart"): _RECORD},
-        ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=False),
-        logger=MagicMock(),
-    )
-
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
-
-    assert notified == 0
     ctx.logger.info.assert_not_called()
-    ctx.logger.warning.assert_called_once_with(
-        "Failed to clear restart tag after notification",
-        room_id="!room:localhost",
-        thread_id="$pending",
-        reason="false_result",
-    )
+    ctx.logger.warning.assert_called_once()
+    assert ctx.logger.warning.call_args.kwargs["reason"] == reason
 
 
 @pytest.mark.asyncio
-async def test_state_clear_exception_is_not_counted_as_notified() -> None:
-    """State-write exceptions should preserve the pending notification for retry."""
-    ctx = SimpleNamespace(
-        query_room_state=_room_state(
-            {_tag_key("$pending", "pending-restart"): _RECORD},
-        ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(side_effect=RuntimeError("state unavailable")),
-        logger=MagicMock(),
-    )
+async def test_ready_hook_requires_sender_aware_query(make_context) -> None:
+    ctx = make_context(_tag_event(), room_state_events_querier=None)
 
-    notified = await hooks._notify_room_threads(ctx, "!room:localhost")
+    await hooks.notify_after_restart(ctx)
 
-    assert notified == 0
-    ctx.logger.info.assert_not_called()
-    ctx.logger.warning.assert_called_once_with(
-        "Failed to clear restart tag after notification",
-        room_id="!room:localhost",
-        thread_id="$pending",
-        reason="exception",
-        exc_info=True,
-    )
+    ctx.logger.warning.assert_called_once()
+    ctx.query_room_state_events.assert_not_awaited()
+    ctx.query_room_state.assert_not_awaited()
+    ctx.send_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_ready_hook_scans_rooms_and_releases_claim_lock(tmp_path: Path) -> None:
-    """Lifecycle entry point should visit all rooms and release its persistent claim lock."""
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=("!one:localhost", "!two:localhost"),
-        logger=MagicMock(),
-    )
-    notify = AsyncMock(side_effect=[1, 0])
+async def test_ready_hook_honors_configured_tag_and_releases_claim(tmp_path: Path, make_context) -> None:
+    custom = "deploy-pending"
+    ctx = make_context(_tag_event(custom), _tag_event(), settings={"tag": " Deploy-Pending "})
 
-    with patch.object(hooks, "_notify_room_threads", notify):
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_awaited_once()
+    assert "`deploy-pending`" in ctx.send_message.await_args.kwargs["text"]
+    assert ctx.put_room_state.await_args_list == [_clear_call(custom)]
+    ctx.logger.info.assert_any_call("Restart-notify complete", notified_count=1)
+    with (tmp_path / ".restart-claim").open() as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.asyncio
+async def test_ready_hook_does_not_steal_held_claim(tmp_path: Path, make_context) -> None:
+    ctx = make_context(_tag_event())
+    with (tmp_path / ".restart-claim").open("w") as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
         await hooks.notify_after_restart(ctx)
 
-    assert notify.await_args_list == [
-        call(ctx, "!one:localhost", hooks.PENDING_RESTART_TAGS, timeout_seconds=10),
-        call(ctx, "!two:localhost", hooks.PENDING_RESTART_TAGS, timeout_seconds=10),
-    ]
-    claim_path = tmp_path / ".restart-claim"
-    claim_fd = os.open(str(claim_path), os.O_RDWR)
-    try:
-        fcntl.flock(claim_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    finally:
-        fcntl.flock(claim_fd, fcntl.LOCK_UN)
-        os.close(claim_fd)
-    ctx.logger.info.assert_called_once_with("Restart-notify complete", notified_count=1)
+        ctx.query_room_state_events.assert_not_awaited()
+        assert (tmp_path / ".restart-claim").exists()
 
 
+@pytest.mark.parametrize("recovers_on_retry", [True, False])
 @pytest.mark.asyncio
-async def test_slow_room_does_not_block_later_restart_notices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stalled full-state read expires, and later rooms still get their notices."""
-    monkeypatch.setattr(hooks, "_ROOM_TIMEOUT_SECONDS", 0.05)
-    slow_room = "!slow:localhost"
-    fast_rooms = tuple(f"!fast{i}:localhost" for i in range(5))
-    monkeypatch.setattr(hooks, "_ROOM_RETRY_TIMEOUT_SECONDS", 0.1)
-    stalled_reads_closed = 0
-    key = _tag_key("$pending", "pending-restart")
-
-    async def query(room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        nonlocal stalled_reads_closed
-        if room_id == slow_room:
-            try:
-                await asyncio.Future()
-            finally:
-                stalled_reads_closed += 1
-        return {key: _RECORD} if state_key is None else _RECORD
-
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=(slow_room, *fast_rooms),
-        query_room_state=query,
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
-
-    async with asyncio.timeout(1):
-        await hooks.notify_after_restart(ctx)
-
-    assert stalled_reads_closed == 2
-    assert sorted(notice.kwargs["room_id"] for notice in ctx.send_message.await_args_list) == list(fast_rooms)
-    assert sorted(clear.args[0] for clear in ctx.put_room_state.await_args_list) == list(fast_rooms)
-
-
-@pytest.mark.asyncio
-async def test_timed_out_discovery_is_retried_last_with_a_longer_deadline(
-    tmp_path: Path,
+async def test_slow_room_is_retried_after_fast_rooms_with_longer_deadline(
+    make_context,
     monkeypatch: pytest.MonkeyPatch,
+    recovers_on_retry: bool,
 ) -> None:
     monkeypatch.setattr(hooks, "_ROOM_TIMEOUT_SECONDS", 0.03)
-    monkeypatch.setattr(hooks, "_ROOM_RETRY_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(hooks, "_ROOM_RETRY_TIMEOUT_SECONDS", 0.15)
     slow = "!slow:localhost"
     fast_rooms = [f"!fast{i}:localhost" for i in range(5)]
     reads: list[str] = []
-    key = _tag_key("$pending", "pending-restart")
+    closed_reads = 0
+    state = _tag_event()
 
-    async def query(room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        if state_key is not None:
-            return _RECORD
+    async def query(room_id: str, _type: str) -> dict[str, RoomStateEvent]:
+        nonlocal closed_reads
         reads.append(room_id)
         if room_id == slow:
-            if reads.count(slow) == 1:
-                await asyncio.Future()
-            await asyncio.sleep(0.06)  # Too slow for the initial deadline, fast enough for the retry.
-        return {key: _RECORD}
+            if reads.count(slow) == 1 or not recovers_on_retry:
+                try:
+                    await asyncio.Future()
+                finally:
+                    closed_reads += 1
+            await asyncio.sleep(0.06)  # Longer than the initial deadline.
+        return {state.state_key: state}
 
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=(slow, *fast_rooms),
-        query_room_state=query,
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
-    )
+    ctx = make_context(state, joined_room_ids=(slow, *fast_rooms), query_room_state_events=query)
     async with asyncio.timeout(1):
         await hooks.notify_after_restart(ctx)
 
+    notified_rooms = [*fast_rooms, slow] if recovers_on_retry else fast_rooms
+    assert closed_reads == 2 - recovers_on_retry
     assert reads == [slow, *fast_rooms, slow]
-    assert [notice.kwargs["room_id"] for notice in ctx.send_message.await_args_list] == [*fast_rooms, slow]
-    assert ctx.put_room_state.await_count == 6
+    assert [notice.kwargs["room_id"] for notice in ctx.send_message.await_args_list] == notified_rooms
+    assert [clear.args[0] for clear in ctx.put_room_state.await_args_list] == notified_rooms
 
 
 @pytest.mark.asyncio
-async def test_discovery_deadline_does_not_interrupt_cleanup_after_send(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Let the old per-room deadline expire during cleanup, then scan again without duplicate notices."""
+async def test_discovery_deadline_does_not_interrupt_cleanup_after_send(make_context, monkeypatch) -> None:
     monkeypatch.setattr(hooks, "_ROOM_TIMEOUT_SECONDS", 0.05)
     threads = ["$first", "$second", "$third"]
-    first_key = _tag_key("$first", "pending-restart")
-    states = {_tag_key(thread, "pending-restart"): _RECORD for thread in threads}
-    notices: list[str] = []
-    stall_first_clear = True
+    states = {_tag_key(thread): _tag_event(thread_id=thread) for thread in threads}
+    ctx = make_context(*states.values())
+    ctx.query_room_state_events.side_effect = lambda *_: dict(states)
 
-    async def query(_room_id: str, _event_type: str, state_key: str | None = None) -> object:
-        return dict(states) if state_key is None else states.get(state_key)
-
-    async def send(*, thread_id: str, **_kwargs: object) -> str:
-        notices.append(thread_id)
-        return "$restart-notice"
-
-    async def clear(_room_id: str, _event_type: str, *, state_key: str, content: dict[str, object]) -> bool:
-        nonlocal stall_first_clear
-        if state_key == first_key and stall_first_clear:
-            stall_first_clear = False
+    async def clear(_room: str, _type: str, *, state_key: str, content: dict[str, object]) -> bool:
+        if state_key == _tag_key("$first"):
             await asyncio.sleep(0.1)
-        states[state_key] = content
+        states[state_key] = RoomStateEvent(EVENT_TYPE, state_key, ROUTER, content)
         return True
 
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=("!room:localhost",),
-        query_room_state=query,
-        send_message=send,
-        put_room_state=clear,
-        logger=MagicMock(),
-    )
+    ctx.put_room_state.side_effect = clear
     async with asyncio.timeout(1):
         await hooks.notify_after_restart(ctx)
-        first_pass = notices.copy()
+        assert [notice.kwargs["thread_id"] for notice in ctx.send_message.await_args_list] == threads
         await hooks.notify_after_restart(ctx)
 
-    assert notices == threads
-    assert first_pass == threads
-    assert all(content == {} for content in states.values())
+    assert ctx.send_message.await_count == len(threads)
+    assert all(event.content == {} for event in states.values())
 
 
 @pytest.mark.asyncio
-async def test_ready_hook_bounds_parallel_room_reads(tmp_path: Path) -> None:
-    """At startup several state reads can overlap, but not every room at once."""
+async def test_ready_hook_bounds_parallel_room_reads(make_context) -> None:
     rooms = tuple(f"!room{i}:localhost" for i in range(8))
     completed = []
     active = peak = 0
 
-    async def query(room_id: str, _event_type: str) -> dict[str, object]:
+    async def query(room_id: str, _type: str) -> dict[str, RoomStateEvent]:
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
@@ -504,74 +494,67 @@ async def test_ready_hook_bounds_parallel_room_reads(tmp_path: Path) -> None:
         completed.append(room_id)
         return {}
 
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=rooms,
-        query_room_state=query,
-        logger=MagicMock(),
-    )
-
-    await hooks.notify_after_restart(ctx)
+    await hooks.notify_after_restart(make_context(joined_room_ids=rooms, query_room_state_events=query))
 
     assert sorted(completed) == list(rooms)
     assert 1 < peak <= 3
 
 
+@pytest.mark.parametrize(("requester", "admitted"), [(ALICE, True), (BOB, False)])
 @pytest.mark.asyncio
-async def test_ready_hook_does_not_steal_held_claim(tmp_path: Path) -> None:
-    """Concurrent startup worker should leave active claim owner untouched."""
-    claim_path = tmp_path / ".restart-claim"
-    claim_fd = os.open(str(claim_path), os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(claim_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={},
-        room_state_querier=object(),
-        joined_room_ids=("!one:localhost",),
-        logger=MagicMock(),
-    )
-    notify = AsyncMock(return_value=1)
-
-    try:
-        with patch.object(hooks, "_notify_room_threads", notify):
-            await hooks.notify_after_restart(ctx)
-        notify.assert_not_awaited()
-        assert claim_path.exists()
-    finally:
-        fcntl.flock(claim_fd, fcntl.LOCK_UN)
-        os.close(claim_fd)
-        claim_path.unlink(missing_ok=True)
-
-
-@pytest.mark.asyncio
-async def test_ready_hook_honors_configured_tag(tmp_path: Path) -> None:
-    """Configured restart tag should replace default aliases."""
-    ctx = SimpleNamespace(
-        state_root=tmp_path,
-        settings={"tag": " Deploy-Pending "},
-        room_state_querier=object(),
-        joined_room_ids=("!room:localhost",),
-        query_room_state=_room_state(
-            {_tag_key("$pending", "deploy-pending"): _RECORD},
+async def test_service_wake_authorizes_the_vouched_requester_at_real_ingress(runtime, requester, admitted) -> None:
+    config, paths = runtime
+    room = nio.MatrixRoom(ROOM, CODE)
+    for member in (CODE, ROUTER, OTHER, ALICE, BOB):
+        room.add_member(member, None, None)
+    client = AsyncMock(spec=nio.AsyncClient, user_id=ROUTER, rooms={ROOM: room})
+    client.room_send.return_value = nio.RoomSendResponse("$wake", ROOM)
+    tag = _tag_event(set_by=requester, note=f"not a wake for {OTHER}")
+    ctx = AgentLifecycleContext(
+        EVENT_BOT_READY,
+        config,
+        paths,
+        "restart",
+        plugin_name="restart-notify",
+        entity_name="router",
+        entity_type="router",
+        rooms=(ROOM,),
+        joined_room_ids=(ROOM,),
+        matrix_user_id=ROUTER,
+        room_state_events_querier=AsyncMock(return_value={tag.state_key: tag}),
+        room_state_querier=AsyncMock(return_value=tag.content),
+        room_state_putter=AsyncMock(return_value=True),
+        message_sender=build_hook_message_sender(
+            client,
+            config,
+            paths,
+            conversation_reader=SimpleNamespace(latest_thread_event_id=AsyncMock(return_value=THREAD)),
         ),
-        send_message=AsyncMock(return_value="$restart-notice"),
-        put_room_state=AsyncMock(return_value=True),
-        logger=MagicMock(),
     )
 
     await hooks.notify_after_restart(ctx)
 
-    ctx.send_message.assert_awaited_once_with(
-        room_id="!room:localhost",
-        text="🔄 Restart completed — this thread's `deploy-pending` changes are now live.",
-        thread_id="$pending",
-        trigger_dispatch=True,
+    client.room_send.assert_awaited_once()
+    content = client.room_send.await_args.kwargs["content"]
+    assert content[ORIGINAL_SENDER_KEY] == requester
+    assert content["m.mentions"] == {"user_ids": [CODE]}
+    assert content[EXACT_MENTIONS_KEY] is True
+    assert content["m.relates_to"]["event_id"] == THREAD
+    event = nio.RoomMessageText.from_dict(
+        {"event_id": "$wake", "sender": ROUTER, "origin_server_ts": 1234567890, "content": content},
     )
-    ctx.put_room_state.assert_awaited_once_with(
-        "!room:localhost",
-        hooks.THREAD_TAGS_EVENT_TYPE,
-        state_key=_tag_key("$pending", "deploy-pending"),
-        content={},
+    membership = AgentReplyMembershipIndex()
+    runtime_view = SimpleNamespace(
+        config=config,
+        agent_reply_memberships=membership,
+        orchestrator=SimpleNamespace(room_steward=lambda _room: None),
     )
+    identity = current_entity_id("code", paths)
+    turn_policy = TurnPolicy(TurnPolicyDeps(runtime_view, ctx.logger, paths, "code", identity, membership))
+    turn_store = SimpleNamespace(is_handled=AsyncMock(return_value=False), record_turn=AsyncMock())
+    validator = IngressValidator(
+        IngressValidatorDeps(runtime_view, paths, "code", identity, turn_store, turn_policy, AsyncMock()),
+    )
+    facts = validator.classify(event, room_id=ROOM)
+    assert facts.run_requester_id == requester
+    assert await validator.precheck_event(room, event, facts) is admitted
