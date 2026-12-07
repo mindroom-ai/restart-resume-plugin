@@ -150,7 +150,7 @@ async def _notify_thread(
                 "Ignoring untrusted restart tag", room_id=room_id, thread_id=thread_id, tag=tag, sender=event.sender
             )
         elif route is None or route == wake_for:
-            clearable.setdefault(tag, seen)  # Clear each logical tag once, preferring its canonical candidate.
+            clearable.setdefault(tag, seen)  # Clear each logical tag once.
 
     if not clearable:
         return False
@@ -195,15 +195,20 @@ async def _notify_room_threads(
     except Exception:
         ctx.logger.warning("Failed to query room state", room_id=room_id, exc_info=True)
         return 0
+    if not tag_states:
+        return 0
 
-    # Any `{}` tombstone wins for the parsed pair, but live spellings carry separate provenance.
     records: dict[str, dict[str, list[_SeenTag]]] = {}
     tombstones: set[tuple[str, str]] = set()
-    for state_key, event in (tag_states or {}).items():
+    for state_key, event in tag_states.items():
         pair = parse_thread_tag_state_key(state_key)
         if pair is None or pair[1] not in pending_tags or not isinstance(event.content, dict):
             continue
         thread_id, tag = pair
+        # An occupied canonical slot shadows old spellings even if its own record cannot wake.
+        canonical_key = _canonical_key(thread_id, tag)
+        if state_key != canonical_key and canonical_key in tag_states:
+            continue
         if not event.content:
             tombstones.add(pair)
         elif (record := parse_thread_tag_record(tag, event.content)) is not None:
@@ -213,10 +218,8 @@ async def _notify_room_threads(
     for thread_id, by_tag in records.items():
         candidates: list[tuple[str, _SeenTag]] = []
         for tag in pending_tags:
-            if (thread_id, tag) not in tombstones and (seen_tags := by_tag.get(tag)):
-                canonical_key = _canonical_key(thread_id, tag)
-                seen_tags.sort(key=lambda seen, key=canonical_key: seen[0] != key)
-                candidates.extend((tag, seen) for seen in seen_tags)
+            if (thread_id, tag) not in tombstones:
+                candidates.extend((tag, seen) for seen in by_tag.get(tag, ()))
         if await _notify_thread(ctx, room_id, thread_id, candidates, entities):
             notified += 1
     return notified

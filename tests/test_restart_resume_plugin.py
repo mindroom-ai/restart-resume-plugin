@@ -29,6 +29,7 @@ ROOM = "!room:localhost"
 THREAD = "$pending"
 PRIMARY = "pending-restart"
 SECONDARY = "restart-pending"
+NONCANONICAL_KEY = json.dumps([THREAD, PRIMARY])
 ALICE = "@alice:localhost"
 BOB = "@bob:localhost"
 CODE = "@mindroom_code:localhost"
@@ -379,10 +380,15 @@ async def test_self_vouched_requester_rejected_by_core_fails_closed(
     ctx.logger.warning.assert_called_once()
 
 
-@pytest.mark.parametrize("duplicate_sender", [BOB, OTHER])
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        pytest.param(_tag_event(state_key=NONCANONICAL_KEY, sender=BOB), id="spoofed-duplicate"),
+        pytest.param(RoomStateEvent(EVENT_TYPE, NONCANONICAL_KEY, CODE, {}), id="tombstone"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_noncanonical_duplicate_cannot_shadow_trusted_canonical_candidate(make_context, duplicate_sender) -> None:
-    duplicate = _tag_event(state_key=json.dumps([THREAD, PRIMARY]), sender=duplicate_sender)
+async def test_live_canonical_tag_ignores_noncanonical_spellings(make_context, duplicate) -> None:
     ctx = make_context(_tag_event(), duplicate)
 
     await hooks.notify_after_restart(ctx)
@@ -390,23 +396,37 @@ async def test_noncanonical_duplicate_cannot_shadow_trusted_canonical_candidate(
     ctx.send_message.assert_awaited_once()
     assert ctx.send_message.await_args.kwargs["mentions"] == [CODE]
     assert ctx.put_room_state.await_args_list == [_clear_call()]
-    assert ctx.logger.warning.call_count == (duplicate_sender == BOB)
+    ctx.logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    [
+        pytest.param(_tag_event(sender=BOB), id="untrusted"),
+        pytest.param(RoomStateEvent(EVENT_TYPE, _tag_key(), CODE, {}), id="tombstone"),
+        pytest.param(RoomStateEvent(EVENT_TYPE, _tag_key(), CODE, {"set_by": ALICE}), id="malformed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_occupied_canonical_slot_blocks_noncanonical_wake(make_context, canonical) -> None:
+    ctx = make_context(_tag_event(state_key=NONCANONICAL_KEY), canonical)
+
+    await hooks.notify_after_restart(ctx)
+
+    ctx.send_message.assert_not_awaited()
+    ctx.put_room_state.assert_not_awaited()
+    assert ctx.logger.warning.call_count == (canonical.sender == BOB)
 
 
 @pytest.mark.asyncio
-async def test_noncanonical_candidate_cannot_clear_untrusted_canonical_event_with_same_content(make_context) -> None:
-    canonical = _tag_event(sender=BOB)
-    noncanonical = _tag_event(state_key=json.dumps([THREAD, PRIMARY]))
-    assert canonical.content == noncanonical.content
-    ctx = make_context(canonical, noncanonical)
+async def test_canonical_legacy_tag_posts_notice_instead_of_noncanonical_wake(make_context) -> None:
+    ctx = make_context(_tag_event(state_key=NONCANONICAL_KEY), _tag_event(set_by="code"))
 
     await hooks.notify_after_restart(ctx)
 
     ctx.send_message.assert_awaited_once()
-    assert ctx.send_message.await_args.kwargs["mentions"] == [CODE]
-    ctx.query_room_state.assert_awaited_once_with(ROOM, EVENT_TYPE, state_key=_tag_key())
-    ctx.put_room_state.assert_not_awaited()
-    ctx.logger.warning.assert_called_once()
+    assert ctx.send_message.await_args.kwargs["trigger_dispatch"] is False
+    assert ctx.put_room_state.await_args_list == [_clear_call()]
 
 
 @pytest.mark.asyncio
@@ -420,12 +440,12 @@ async def test_legacy_notice_does_not_clear_spoofed_alias(make_context) -> None:
     assert ctx.put_room_state.await_args_list == [_clear_call(SECONDARY)]
 
 
-@pytest.mark.parametrize("canonical", [True, False])
+@pytest.mark.parametrize(("canonical", "same_content"), [(True, False), (False, False), (False, True)])
 @pytest.mark.asyncio
-async def test_fresh_canonical_re_tag_is_not_erased_by_cleanup(make_context, canonical) -> None:
-    state_key = _tag_key() if canonical else json.dumps([THREAD, PRIMARY])
+async def test_fresh_canonical_re_tag_is_not_erased_by_cleanup(make_context, canonical, same_content) -> None:
+    state_key = _tag_key() if canonical else NONCANONICAL_KEY
     scanned = _tag_event(state_key=state_key)
-    fresh = {**scanned.content, "set_at": "2026-11-19T00:05:00Z"}
+    fresh = scanned.content if same_content else {**scanned.content, "set_at": "2026-11-19T00:05:00Z"}
     ctx = make_context(scanned, query_room_state=AsyncMock(return_value=fresh))
 
     await hooks.notify_after_restart(ctx)
@@ -448,22 +468,21 @@ async def test_unreadable_canonical_tag_is_kept_with_distinct_log(make_context) 
 
 @pytest.mark.asyncio
 async def test_noncanonical_record_is_tombstoned_at_canonical_key(make_context) -> None:
-    ctx = make_context(_tag_event(state_key=json.dumps([THREAD, PRIMARY])))
+    ctx = make_context(_tag_event(state_key=NONCANONICAL_KEY))
 
     await hooks.notify_after_restart(ctx)
 
+    ctx.send_message.assert_awaited_once()
     ctx.query_room_state.assert_awaited_once_with(ROOM, EVENT_TYPE, state_key=_tag_key())
     assert ctx.put_room_state.await_args_list == [_clear_call()]
 
 
 @pytest.mark.asyncio
-async def test_tombstone_wins_across_key_spellings_and_malformed_records_are_ignored(make_context) -> None:
+async def test_noncanonical_tombstone_wins_without_canonical_slot_and_old_state_is_ignored(make_context) -> None:
     legacy_key = "$old"
     ctx = make_context(
-        _tag_event(state_key=json.dumps(["$a", PRIMARY])),
-        RoomStateEvent(EVENT_TYPE, _tag_key("$a"), CODE, {}),
-        _tag_event(thread_id="$b"),
-        RoomStateEvent(EVENT_TYPE, json.dumps(["$b", PRIMARY]), CODE, {}),
+        _tag_event(state_key=NONCANONICAL_KEY),
+        RoomStateEvent(EVENT_TYPE, f" {NONCANONICAL_KEY}", CODE, {}),
         RoomStateEvent(EVENT_TYPE, _tag_key("$missing_date"), CODE, {"set_by": ALICE}),
         RoomStateEvent(EVENT_TYPE, legacy_key, CODE, {"tags": {PRIMARY: {"set_by": ALICE}}}),
     )
@@ -476,8 +495,8 @@ async def test_tombstone_wins_across_key_spellings_and_malformed_records_are_ign
 
 @pytest.mark.asyncio
 async def test_non_object_content_is_not_a_tombstone(make_context) -> None:
-    malformed = RoomStateEvent(EVENT_TYPE, json.dumps([THREAD, PRIMARY]), CODE, [])  # type: ignore[arg-type]
-    ctx = make_context(_tag_event(), malformed)
+    malformed = RoomStateEvent(EVENT_TYPE, f" {NONCANONICAL_KEY}", CODE, [])  # type: ignore[arg-type]
+    ctx = make_context(_tag_event(state_key=NONCANONICAL_KEY), malformed)
 
     await hooks.notify_after_restart(ctx)
 
