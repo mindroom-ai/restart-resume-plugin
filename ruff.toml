@@ -1,0 +1,3 @@
+# Match MindRoom's line width and Python target.
+line-length = 120
+target-version = "py313"
