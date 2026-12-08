@@ -21,5 +21,6 @@ jobs:
     with:
       plugin_repository: ${{ github.repository }}
       plugin_ref: ${{ github.sha }}
+      mindroom_ref: main
       artifact_name: restart-resume-plugin
       require_tests: true
